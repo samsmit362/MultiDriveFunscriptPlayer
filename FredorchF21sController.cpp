@@ -273,8 +273,17 @@ bool FredorchF21sController::connectWithAddress(uint64_t deviceAddress)
         m_lastNotifyBytes.clear();
         m_notifyHistory.clear();
         // Fresh session: no unconfirmed writes from a previous link.
+        m_unconfirmed.clear();
         m_slotAckLedger.clear();
     }
+    // Reset per-session TX timing and command-confirmation counters so a
+    // reconnect starts from a clean slate (no stale timestamps, no stale
+    // generation numbers that would confuse the UI status indicators).
+    m_lastTxMs.store(0, std::memory_order_relaxed);
+    m_lastLoopCmdGen.store(0, std::memory_order_relaxed);
+    m_lastLoopCmdConfirmed.store(true, std::memory_order_relaxed);
+    m_lastPlayCmdGen.store(0, std::memory_order_relaxed);
+    m_lastPlayCmdConfirmed.store(true, std::memory_order_relaxed);
 
     // Step 1b: Register the raw-notify callback so readPlayState() can
     // capture Modbus responses from the FFB2 notify characteristic.
@@ -589,6 +598,21 @@ void FredorchF21sController::disconnect()
     // Clear play/loop state so the next session starts from a known state.
     m_playing.store(false);
     m_lastLoopOn.store(false);
+
+    // Clear all echo-verification state: any unconfirmed frames from this
+    // session are stale after the link teardown. Without this, a reconnect
+    // inherits entries whose firstSentAtMs is in the past, causing
+    // unifiedSendAndConfirm() to immediately declare a critical failure.
+    {
+        std::lock_guard l(m_playStateMtx);
+        m_unconfirmed.clear();
+        m_slotAckLedger.clear();
+    }
+    m_lastTxMs.store(0, std::memory_order_relaxed);
+    m_lastLoopCmdGen.store(0, std::memory_order_relaxed);
+    m_lastLoopCmdConfirmed.store(true, std::memory_order_relaxed);
+    m_lastPlayCmdGen.store(0, std::memory_order_relaxed);
+    m_lastPlayCmdConfirmed.store(true, std::memory_order_relaxed);
 
     // -----------------------------------------------------------------
     // 3. Tear down the GATT link.

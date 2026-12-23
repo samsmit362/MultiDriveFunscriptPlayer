@@ -976,8 +976,11 @@ void MainWindow::handleCheckFunscript()
         }
         else
         {
+            QString diag;
             QString result_details, warnings_details;
             bool res = get_fredorch_statistics_data(g_fd);
+            diag += QString("fd_ok=%1 pos_data=%2 spd_data=%3\n")
+                .arg(res).arg((int)g_fd.positions_data.size()).arg((int)g_fd.speeds_data.size());
 
             if (!res)
             {
@@ -986,33 +989,48 @@ void MainWindow::handleCheckFunscript()
             else
             {
                 fredorch_funscript_data ffd;
+                FredorchPhaseCorrector phase_corrector;
+                phase_corrector.reset();
                 if (get_fredorch_funscript_data(funscript, ffd))
                 {
                     std::vector<fredorch_splined_data> splined_data;
+                    std::vector<fredorch_splined_data> result;
+                    LARGE_INTEGER start_time, _start_time, end_time, _end_time, Frequency;
+                    QueryPerformanceFrequency(&Frequency);
+                    QueryPerformanceCounter(&start_time);
+
                     for (int id = 0; id < static_cast<int>(ffd.strokes_info.size()); ++id)
                     {
                         QString error_details;
-                        std::vector<fredorch_splined_data> result;
                         bool genOk;
 
+                        QueryPerformanceCounter(&_start_time);
                         genOk = generate_fredorch_splined_funscript(ffd,
                             ffd.strokes_info[id].stroke_begin_id,
+                            result.size() > 0 ? ffd.funscript_data[ffd.strokes_info[id].stroke_begin_id].first + phase_corrector.get_corr(0) :
                             ffd.funscript_data[ffd.strokes_info[id].stroke_begin_id].first,
-                            -1,
+                            result.size() > 0 ? result.back().device_pos : -1,
                             ffd.strokes_info[id].stroke_end_id,
                             g_fd,
                             g_max_device_pos,
                             1, g_max_segments, g_max_segments_between_plateaus,
                             g_min_move_duration_near_plateau_planned_ms, g_min_plateau_planned_ms, g_min_stroke_duration_planned_ms,
                             g_max_hold_zone_epsilon, g_min_segment_duration_forward_ms, g_min_segment_duration_backward_ms, result, &error_details);
+                        QueryPerformanceCounter(&_end_time);
+
+                        int dt = time_diff_in_milliseconds(_end_time, _start_time, Frequency);
+
+                        diag += QString("gen_ok=%1 performance_time:%2ms splined_rows=%3\n---- details ----\n%4---- end details ----\n\n")
+                            .arg((int)genOk)
+                            .arg(dt)
+                            .arg((int)result.size())
+                            .arg(error_details);
 
                         if (genOk)
                         {
                             splined_data.append_range(result);
 
-                            error_details = error_details.split('\n')
-                                .filter("warning", Qt::CaseInsensitive)
-                                .join('\n');
+                            error_details = error_details.split('\n').filter("warning", Qt::CaseInsensitive).join('\n');
                             if (error_details.size() > 0)
                             {
                                 warnings_details += "----------\n" + error_details + "\n----------\n";
@@ -1020,11 +1038,18 @@ void MainWindow::handleCheckFunscript()
                         }
                         else
                         {
-                            result_details += "----------\n" + error_details + "----------\n";
+                            error_details = error_details.split('\n').filter("error", Qt::CaseInsensitive).join('\n');
+                            result_details += "----------\n" + error_details + "\n----------\n";
                         }
 
                         res = res && genOk;
                     }
+                    QueryPerformanceCounter(&end_time);
+
+                    int dt = time_diff_in_milliseconds(end_time, start_time, Frequency);
+                    diag = QString("TOTAL: gen_ok=%1 performance_time:%2ms\n")
+                        .arg((int)res)
+                        .arg(dt) + diag;
 
                     if (res)
                     {
@@ -1042,6 +1067,15 @@ void MainWindow::handleCheckFunscript()
                     else
                     {
                         result_details = QString("generate_fredorch_splined_funscript(...) failed\n") + result_details;
+                    }
+
+                    const QString diagPath = g_root_dir + "\\res_data\\" + info.completeBaseName() + ".verify.log";
+                    QFile df(diagPath);
+                    if (df.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate))
+                    {
+                        QTextStream ts(&df);
+                        ts << diag;
+                        df.close();
                     }
                 }
                 else
@@ -2038,6 +2072,8 @@ void MainWindow::handleUseModifyFunscriptFunctions()
 {
     if (g_work_in_progress && !g_initial_start)
     {
+        show_msg("", 0, MessageType::Clean);
+
         {
             std::lock_guard lk(g_change_in_use_modify_funscript_functions_mutex);
             g_was_change_in_use_modify_funscript_functions = true;
