@@ -24,7 +24,7 @@ Both supported drives use **real-time closed-loop computer vision** (webcam trac
 ---
 
 ## Forum
-Discussion forum on: [discuss.eroscripts.com](https://discuss.eroscripts.com/t/hismithcontrol-hismith-control-with-funscripts-support/169661)
+Discussion forum on: [discuss.eroscripts.com](https://discuss.eroscripts.com/t/multidrivefunscriptplayer-high-precision-linear-actuator-controller-and-funscript-player/169661)
 
 ## Key Features
 - **Multi-Drive Support:** Native support for **Hismith** and **Fredorch F21S / YXlinksSPP** linear drives.

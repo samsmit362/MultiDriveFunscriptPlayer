@@ -26,13 +26,15 @@
 //
 // The DP (Viterbi / Bellman) searches over the discrete grid of device
 // positions and speed indices to find the chain of segments that:
-//   - minimises shape error (mm deviation from the reference curve)
-//   - minimises time error (accumulated segment time vs. target duration)
-//   - minimises jerk (delta-v between consecutive segments)
-//   - respects a gear-ladder constraint (|delta_speed_index| <= 2)
+//   - minimises the RMSE of intermediate boundary positions vs. the reference
+//   - minimises the final time deviation (threshold-based: 0 inside the
+//     threshold, quadratic growth beyond)
+//   - respects a HARD direction constraint on the 2nd derivative: the
+//     device speed must follow the same monotonic direction as the
+//     reference speed (accelerating or decelerating)
 //   - supports hold (full stop) sections: horizontal segments with
 //     dev_speed == DEVICE_STOP_SPEED and duration >= minPlateauMs
-//   - uses soft start / end (speed <= 7 on first / last segment for long strokes)
+//   - enforces minimum segment durations
 //
 // All code, comments, and log text are in ENGLISH per project spec
 // (.roo/rules/agents.md).
@@ -54,6 +56,8 @@
 #endif
 
 #include <QPair>
+#include <QString>
+#include <QDebug>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -127,8 +131,6 @@ namespace FredorchSplinePlanner
     }
 
     // Inverse: device position (continuous) for a given real mm distance.
-    // Linear interpolation between calibration points (in mm space);
-    // linear extrapolation beyond the last calibrated point.
     inline double devPosForMmContinuous(const std::vector<QPair<int, double>>& positions, double mm)
     {
         if (mm <= 0.0 || positions.empty()) return 0.0;
@@ -165,8 +167,6 @@ namespace FredorchSplinePlanner
     inline int devPosForMm(const std::vector<QPair<int, double>>& positions,
                            double mm, int maxDev)
     {
-        // Handle boundary cases directly (positions_data grid starts at 10,
-        // so 0 is not a grid point and would be incorrectly snapped to 10)
         if (mm <= 0.0) return 0;
         const double mt = mmTotal(positions, maxDev);
         if (mt > 1e-6 && mm >= mt) return maxDev;
@@ -174,8 +174,6 @@ namespace FredorchSplinePlanner
         double devContinuous = devPosForMmContinuous(positions, mm);
         devContinuous = std::clamp(devContinuous, 0.0, static_cast<double>(maxDev));
 
-        // Snap to the closest grid point (from positions_data, <= maxDev)
-        // Also consider 0 as a valid candidate (not in positions_data)
         int best = 0;
         double bestDist = std::abs(0.0 - devContinuous);
         for (const auto& pt : positions)
@@ -191,8 +189,7 @@ namespace FredorchSplinePlanner
         return std::clamp(best, 0, maxDev);
     }
 
-    // funscript .second (0..100, inverted: 0 = home, 100 = fully extended)
-    // for a given device position.
+    // funscript .second (0..100, inverted) for a given device position.
     inline double secondForDevPos(const std::vector<QPair<int, double>>& positions,
                                   double devPos, int maxDev)
     {
@@ -201,8 +198,7 @@ namespace FredorchSplinePlanner
         return 100.0 * mmForDevPos(positions, devPos) / mt;
     }
 
-    // Device position (snapped to grid, clamped to [0, maxDev]) for a given
-    // funscript .second (0..100, inverted).
+    // Device position (snapped to grid) for a given funscript .second.
     inline int devPosForSecond(const std::vector<QPair<int, double>>& positions,
                                double second, int maxDev)
     {
@@ -215,8 +211,6 @@ namespace FredorchSplinePlanner
     // -----------------------------------------------------------------
     // Segment timing
     // -----------------------------------------------------------------
-    // Computed duration (ms) of a move between two device positions at a
-    // given speed index, using the real mm calibration.
     inline double calcSegmentTimeMs(const std::vector<QPair<int, double>>& positions,
                                     const std::vector<QPair<int, double>>& speeds,
                                     int fromDev, int toDev, int speedIdx)
@@ -234,7 +228,6 @@ namespace FredorchSplinePlanner
     // -----------------------------------------------------------------
     // Reference-curve sampling
     // -----------------------------------------------------------------
-    // Linear interpolation of origin[i].second at video time t.
     inline double sampleOriginSecondAt(const std::vector<QPair<int, double>>& origin, int t)
     {
         if (origin.empty()) return 0.0;
@@ -259,9 +252,6 @@ namespace FredorchSplinePlanner
     // -----------------------------------------------------------------
     // Discrete position grid
     // -----------------------------------------------------------------
-    // Build the list of allowed device positions (values from
-    // fd.positions_data that are <= maxDev) in the closed interval [a, b].
-    // Ensures both endpoints are present.
     inline std::vector<int> gridBetween(const std::vector<QPair<int, double>>& positions,
                                         int a, int b, int maxDev)
     {
@@ -274,7 +264,6 @@ namespace FredorchSplinePlanner
             if (pt.first >= lo && pt.first <= hi)
                 grid.push_back(pt.first);
         }
-        // Ensure 0 is included if it's in range (not in positions_data grid)
         if (lo <= 0 && (grid.empty() || grid.front() != 0))
             grid.insert(grid.begin(), 0);
         if (grid.empty() || grid.front() != lo)
@@ -283,10 +272,827 @@ namespace FredorchSplinePlanner
             grid.push_back(hi);
         std::sort(grid.begin(), grid.end());
         grid.erase(std::unique(grid.begin(), grid.end()), grid.end());
-        // For downward strokes (a > b), reverse the grid so that
-        // grid[0] == a (start) and grid[P-1] == b (end)
         if (a > b) std::reverse(grid.begin(), grid.end());
         return grid;
+    }
+
+    // -----------------------------------------------------------------
+    // DP (Viterbi / Bellman) for one half-stroke — NO RELAXATION
+    // -----------------------------------------------------------------
+    // Plans a sequence of numSegs segments that move the device from
+    // posStart to posEnd in the time window [tStart, tEnd], approximating
+    // the shape encoded in `origin`.
+    //
+    // Cost function (computed only on the final step):
+    //   finalCost = wShape * RMSE + timeCost
+    //   RMSE = sqrt( sum(shapeErr_k^2) / (numSteps - 1) )  [intermediate boundaries only]
+    //   timeCost = 0 if |accumTime - totalMs| <= maxTimeDeviationMs
+    //            = wTime * (|accumTime - totalMs| - maxTimeDeviationMs)^2 otherwise
+    //
+    // Hard constraints (transitions that violate these are simply skipped):
+    //   - Direction constraint: device speed monotonicity must match the
+    //     reference speed monotonicity (based on refSpeedAtStep)
+    //   - Minimum segment duration
+    //   - Strict position monotonicity per segment
+    //
+    // No hold (stop) sections: use planHalfStrokeDPHoldZones for that.
+    // Returns true if a valid chain was found; outSegments is filled.
+    inline bool planHalfStrokeDP(
+        const std::vector<QPair<int, double>>& positions,
+        const std::vector<QPair<int, double>>& speeds,
+        const std::vector<QPair<int, double>>& origin,
+        int posStart, int posEnd,
+        int tStart, int tEnd,
+        int maxDev,
+        int numSegs,
+        std::vector<Segment>& outSegments,
+        int minSegmentDurationMs = 60,
+        double maxOriginSpeedDiff = 1.25,
+        double maxTimeDeviationMs = 30.0,
+        QString* p_res_details = nullptr,
+        bool enableSecondDerivativeCheck = true)
+    {
+        outSegments.clear();
+        if (numSegs < 1) numSegs = 1;
+        if (speeds.empty() || positions.empty()) return false;
+
+        const auto grid = gridBetween(positions, posStart, posEnd, maxDev);
+
+        // Degenerate: only one grid point — the device does not move
+        if (grid.size() < 2)
+        {
+            outSegments.push_back({posEnd, DEVICE_STOP_SPEED, static_cast<double>(tEnd - tStart)});
+            return true;
+        }
+
+        const int P = static_cast<int>(grid.size());
+        const int S = static_cast<int>(speeds.size());
+        const int numSteps = numSegs;
+
+        // This function plans MOVES only (no hold / stop sections);
+        // hold-zone planning lives in planHalfStrokeDPHoldZones.
+        const int totalDurMs = (tEnd > tStart) ? (tEnd - tStart) : 0;
+
+        // mm at each grid point
+        std::vector<double> gridMm(P);
+        for (int i = 0; i < P; i++)
+            gridMm[i] = mmForDevPos(positions, static_cast<double>(grid[i]));
+
+        const double mt = mmTotal(positions, maxDev);
+
+        // -----------------------------------------------------------------
+        // Precompute reference SPEED at each step boundary (uniform time grid)
+        // refSpeedAtStep[k] = average reference speed during interval [t_{k-1}, t_k]
+        // Used by the direction constraint (HARD filter on 2nd derivative).
+        // -----------------------------------------------------------------
+        std::vector<double> refSpeedAtStep(numSteps + 1);
+        refSpeedAtStep[0] = 0.0;
+        for (int k = 1; k <= numSteps; k++)
+        {
+            const int tK  = tStart + static_cast<int>(
+                std::round(static_cast<double>(tEnd - tStart) * k / numSteps));
+            const int tKm = tStart + static_cast<int>(
+                std::round(static_cast<double>(tEnd - tStart) * (k - 1) / numSteps));
+            const double mmK  = std::clamp(sampleOriginSecondAt(origin, tK), 0.0, 100.0) / 100.0 * mt;
+            const double mmKm = std::clamp(sampleOriginSecondAt(origin, tKm), 0.0, 100.0) / 100.0 * mt;
+            const double dtMs = static_cast<double>(tK - tKm);
+            refSpeedAtStep[k] = (dtMs > 0.0) ? std::abs(mmK - mmKm) / (dtMs / 1000.0) : 0.0;
+        }
+
+        // Max origin speed (mm/s) over [tStart, tEnd] — for capping device speed
+        double maxOriginSpeedMmSec = 0.0;
+        {
+            const int N = origin.size();
+            int i, j, strokeIdStart = -1, strokeIdEnd = -1;
+
+            for (i = 0; i < N; i++)
+            {
+                if (origin[i].first >= tStart) { strokeIdStart = i; break; }
+            }
+            if (strokeIdStart == -1)
+                return false;
+
+            for (i = strokeIdStart + 1; i < N; i++)
+            {
+                if (origin[i].first >= tEnd) { strokeIdEnd = i; break; }
+            }
+            if (strokeIdEnd == -1)
+                return false;
+
+            for (i = strokeIdStart; i < strokeIdEnd; i++)
+            {
+                j = i + 1;
+                if (origin[j].first - origin[i].first < 50)
+                {
+                    j++;
+                }
+
+                if (j <= strokeIdEnd)
+                {
+                    double piMm = std::clamp(origin[i].second, 0.0, 100.0) / 100.0 * mt;
+                    double pjMm = std::clamp(origin[j].second, 0.0, 100.0) / 100.0 * mt;
+
+                    double v = (std::abs(pjMm - piMm) * 1000.0) / (origin[j].first - origin[i].first);
+                    if (v > maxOriginSpeedMmSec) maxOriginSpeedMmSec = v;
+                }
+            }
+
+            i = strokeIdEnd;
+            j = strokeIdEnd;
+
+            if (i > strokeIdStart)
+            {
+                i--;
+                if ((i > strokeIdStart) && (origin[j].first - origin[i].first < 50))
+                {
+                    i--;
+                }
+
+                double piMm = std::clamp(origin[i].second, 0.0, 100.0) / 100.0 * mt;
+                double pjMm = std::clamp(origin[j].second, 0.0, 100.0) / 100.0 * mt;
+
+                double v = (std::abs(pjMm - piMm) * 1000.0) / (origin[j].first - origin[i].first);
+                if (v > maxOriginSpeedMmSec) maxOriginSpeedMmSec = v;
+            }
+        }
+
+        // Speeds in mm/s (indexed by speed index)
+        std::vector<double> vOfSpeed(S);
+        for (int s = 0; s < S; s++)
+            vOfSpeed[s] = speeds[s].second;
+
+        int maxSafeSpeed = S - 1;
+        const double amplitudeMm = std::abs(gridMm[P - 1] - gridMm[0]);
+
+        // Cap speed by origin's max speed with margin
+        if (maxOriginSpeedMmSec > 0.0)
+        {
+            const double originSpeedCap = std::max(vOfSpeed.front(), maxOriginSpeedMmSec * maxOriginSpeedDiff);
+            for (int s = S - 1; s > 0; s--)
+            {
+                if (vOfSpeed[s] > originSpeedCap)
+                    maxSafeSpeed = std::min(maxSafeSpeed, s - 1);
+                else
+                    break;
+            }
+        }
+
+        const double totalMsVal = static_cast<double>(tEnd - tStart);
+
+        // Minimum segment duration (this function plans moves only)
+        const double minSegMs = (minSegmentDurationMs > 0)
+            ? std::min(static_cast<double>(minSegmentDurationMs), totalMsVal)
+            : 0.0;
+
+        // =============================================================
+        // OPTIMIZATION TOGGLES — set to false to revert to old behavior
+        // =============================================================
+        constexpr bool OPT_ACTIVE_LISTS = true;  // [1] Iterate only non-empty states
+        constexpr bool OPT_INLINE_SEGMS = true;  // [2] distMm*1000/v (no calcSegmentTimeMs)
+        constexpr bool OPT_REF_LUT      = true;  // [3] refMmLut[] (no sampleOriginSecondAt)
+        constexpr bool OPT_DIR_TABLE    = true;  // [4] Precomputed dirTable (no lambda)
+        constexpr bool OPT_TIGHT_PNEXT  = true;  // [5] pNext from pPrev+1 (vs from 0)
+        // =============================================================
+
+        // Cost weights
+        constexpr double wShape = 1.0;   // multiplier on RMSE (mm)
+        constexpr double wTime  = 100.0;  // multiplier on (excess ms)^2
+
+        // Direction constraint tolerance (mm/s)
+        constexpr double kDirEps = 0.01;
+
+        // -----------------------------------------------------------------
+        // DP without relaxation: each state holds a vector of candidates
+        // -----------------------------------------------------------------
+        struct Candidate
+        {
+            double accumTime  = 0.0;
+            double shapeSumSq = 0.0;   // accumulated sum of shapeErr^2 over intermediate boundaries
+            double srcVelMm   = 0.0;   // mean source velocity (mm/s) over this segment
+            int prevPosIdx    = -1;
+            int prevSpeed     = -1;
+            int prevIdx       = -1;   // index into dp[k-1][prevPosIdx][prevSpeed]
+        };
+
+        using StateVec = std::vector<Candidate>;
+        std::vector<std::vector<std::vector<StateVec>>> dp(
+            numSteps + 1,
+            std::vector<std::vector<StateVec>>(
+                P,
+                std::vector<StateVec>(S)));
+
+        const bool directionUp = (posEnd >= posStart);
+
+        // -----------------------------------------------------------------
+        // Precomputed 2nd-derivative direction table:
+        // dirTable[k][sPrev][sNext] == 1 means the speed transition is
+        // allowed at step k. mode +1: device must not decelerate;
+        // mode -1: must not accelerate; mode 0: free.
+        // (sNext == sPrev is always allowed: constant speed -> zero
+        // 2nd derivative inside the run.)
+        // -----------------------------------------------------------------
+        std::vector<std::vector<std::vector<unsigned char>>> dirTable(
+            numSteps + 1,
+            std::vector<std::vector<unsigned char>>(
+                S, std::vector<unsigned char>(S, 1)));
+        for (int k = 1; k <= numSteps; k++)
+        {
+            int mode = 0;
+            if (k == 1)
+            {
+                if (refSpeedAtStep[1] > kDirEps) mode = 1;
+            }
+            else
+            {
+                const double prevRef = refSpeedAtStep[k - 1];
+                const double curRef  = refSpeedAtStep[k];
+                if (curRef > prevRef + kDirEps)      mode = 1;
+                else if (curRef < prevRef - kDirEps) mode = -1;
+            }
+            if (mode != 0)
+            {
+                auto& table = dirTable[k];
+                for (int sp = 0; sp <= maxSafeSpeed; sp++)
+                    for (int sn = 0; sn <= maxSafeSpeed; sn++)
+                        table[sp][sn] = (mode > 0)
+                            ? (vOfSpeed[sn] >= vOfSpeed[sp])
+                            : (vOfSpeed[sn] <= vOfSpeed[sp]);
+            }
+        }
+
+        // LUT of the reference position (mm) indexed by absolute-time offset
+        // [0 .. totalDurMs]; replaces sampleOriginSecondAt (binary search)
+        // in the inner DP loop.
+        std::vector<double> refMmLut(totalDurMs + 1);
+        for (int i = 0; i <= totalDurMs; i++)
+            refMmLut[i] = std::clamp(
+                sampleOriginSecondAt(origin, tStart + i), 0.0, 100.0) / 100.0 * mt;
+
+        // Init: step 0, posIdx 0 (grid[0] == posStart), any real speed.
+        // activePrev holds packed (posIdx * S + speed) codes of non-empty states.
+        std::vector<int> activePrev;
+        activePrev.reserve(S);
+        for (int s = 0; s <= maxSafeSpeed; s++)
+        {
+            dp[0][0][s].push_back({0.0, 0.0, 0.0, -1, -1, -1});
+            activePrev.push_back(s);
+        }
+
+
+        // -----------------------------------------------------------------
+        // Pareto pruning: for a state vector, keep only non-dominated candidates.
+        // A dominates B if A.accumTime <= B.accumTime AND A.shapeSumSq <= B.shapeSumSq
+        // (at least one strict). Sort by accumTime, keep decreasing shapeSumSq front.
+        // -----------------------------------------------------------------
+        auto prunePareto = [](StateVec& vec)
+        {
+            if (vec.size() <= 1) return;
+            std::sort(vec.begin(), vec.end(),
+                [](const Candidate& a, const Candidate& b)
+                {
+                    if (a.accumTime != b.accumTime)
+                        return a.accumTime < b.accumTime;
+                    return a.shapeSumSq < b.shapeSumSq;
+                });
+            StateVec front;
+            front.reserve(vec.size());
+            double minShapeSq = std::numeric_limits<double>::infinity();
+            for (const auto& c : vec)
+            {
+                if (c.shapeSumSq < minShapeSq)
+                {
+                    front.push_back(c);
+                    minShapeSq = c.shapeSumSq;
+                }
+            }
+            vec.swap(front);
+        };
+
+        // -----------------------------------------------------------------
+        // Main DP loop (active states only)
+        // -----------------------------------------------------------------
+        for (int k = 1; k <= numSteps; k++)
+        {
+            const bool isLast = (k == numSteps);
+
+            std::vector<int> activeCur;
+
+            if (OPT_ACTIVE_LISTS)
+            {
+                for (const int code : activePrev)
+                {
+                    const int pPrev = code / S;
+                    const int sPrev = code % S;
+                    const StateVec& curList = dp[k - 1][pPrev][sPrev];
+
+                    // [5] pNext bounds: the grid is always ordered from posStart
+                    // to posEnd (reversed by gridBetween for backward strokes),
+                    // so the device always advances to a strictly higher index.
+                    // On the last step we must land exactly on P-1.
+                    const int pNextBegin = isLast ? (P - 1)
+                        : (OPT_TIGHT_PNEXT ? (pPrev + 1) : 0);
+                    const int pNextEnd   = P;
+
+                    const auto& dirRow = dirTable[k][sPrev];
+
+                    for (int pNext = pNextBegin; pNext < pNextEnd; pNext++)
+                    {
+                        if (pNext == pPrev) continue;
+
+                        // [5] fallback: old-style value monotonicity check
+                        if (!OPT_TIGHT_PNEXT)
+                        {
+                            if (directionUp && grid[pNext] <= grid[pPrev]) continue;
+                            if (!directionUp && grid[pNext] >= grid[pPrev]) continue;
+                        }
+
+                        const double distMm = std::abs(gridMm[pNext] - gridMm[pPrev]);
+                        if (distMm <= 1e-9) continue;
+
+                        for (int sNext = 0; sNext <= maxSafeSpeed; sNext++)
+                        {
+                            // [2] segMs computation
+                            const double segMs = OPT_INLINE_SEGMS
+                                ? distMm * 1000.0 / vOfSpeed[sNext]
+                                : calcSegmentTimeMs(positions, speeds, grid[pPrev], grid[pNext], sNext);
+                            if (minSegMs > 0.0 && segMs < minSegMs) continue;
+
+                            StateVec& dst = dp[k][pNext][sNext];
+                            if (dst.empty() && dst.capacity() < 8) dst.reserve(8);
+
+                            for (int curIdx = 0; curIdx < static_cast<int>(curList.size()); curIdx++)
+                            {
+                                const Candidate& cur = curList[curIdx];
+                                const double newAccum = cur.accumTime + segMs;
+
+                                // Mean source velocity over this segment (full interval)
+                                const int tA = std::clamp(static_cast<int>(std::round(cur.accumTime)), 0, totalDurMs);
+                                const int tB = std::clamp(static_cast<int>(std::round(newAccum)), 0, totalDurMs);
+                                const double newSrcVelMm = (tB > tA)
+                                    ? (refMmLut[tB] - refMmLut[tA]) / ((tB - tA) / 1000.0)
+                                    : cur.srcVelMm;
+
+                                // Direction constraint: compare physical source acceleration with speed change
+                                if (enableSecondDerivativeCheck && sNext != sPrev)
+                                {
+                                    const double srcAccRaw = newSrcVelMm - cur.srcVelMm;
+                                    const double srcPhysAcc = directionUp ? srcAccRaw : -srcAccRaw;
+                                    if (srcPhysAcc > kDirEps && vOfSpeed[sNext] < vOfSpeed[sPrev]) continue;
+                                    if (srcPhysAcc < -kDirEps && vOfSpeed[sNext] > vOfSpeed[sPrev]) continue;
+                                }
+
+                                // Shape error is accumulated at INTERMEDIATE
+                                // boundaries only (the final boundary is excluded).
+                                double newShapeSumSq = cur.shapeSumSq;
+                                if (!isLast)
+                                {
+                                    // [3] refMmLut vs sampleOriginSecondAt
+                                    double refMm;
+                                    if (OPT_REF_LUT)
+                                    {
+                                        int rel = static_cast<int>(std::round(newAccum));
+                                        if (rel < 0) rel = 0;
+                                        else if (rel > totalDurMs) rel = totalDurMs;
+                                        refMm = refMmLut[rel];
+                                    }
+                                    else
+                                    {
+                                        const int tActual = std::clamp(
+                                            tStart + static_cast<int>(std::round(newAccum)),
+                                            tStart, tEnd);
+                                        const double sRef = sampleOriginSecondAt(origin, tActual);
+                                        refMm = std::clamp(sRef, 0.0, 100.0) / 100.0 * mt;
+                                    }
+                                    const double shapeErr = gridMm[pNext] - refMm;
+                                    newShapeSumSq += shapeErr * shapeErr;
+                                }
+
+                                dst.push_back({
+                                    newAccum, newShapeSumSq, newSrcVelMm, pPrev, sPrev, curIdx
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            else
+            {
+                // [1] fallback: old-style full P x S iteration
+                for (int pPrev = 0; pPrev < P; pPrev++)
+                {
+                    for (int sPrev = 0; sPrev < S; sPrev++)
+                    {
+                        const StateVec& curList = dp[k - 1][pPrev][sPrev];
+                        if (curList.empty()) continue;
+
+                        const int pNextBegin = isLast ? (P - 1)
+                            : (OPT_TIGHT_PNEXT ? (pPrev + 1) : 0);
+                        const int pNextEnd   = P;
+
+                        const auto& dirRow = dirTable[k][sPrev];
+
+                        for (int pNext = pNextBegin; pNext < pNextEnd; pNext++)
+                        {
+                            if (pNext == pPrev) continue;
+
+                            if (!OPT_TIGHT_PNEXT)
+                            {
+                                if (directionUp && grid[pNext] <= grid[pPrev]) continue;
+                                if (!directionUp && grid[pNext] >= grid[pPrev]) continue;
+                            }
+
+                            const double distMm = std::abs(gridMm[pNext] - gridMm[pPrev]);
+                            if (distMm <= 1e-9) continue;
+
+                            for (int sNext = 0; sNext <= maxSafeSpeed; sNext++)
+                            {
+                                const double segMs = OPT_INLINE_SEGMS
+                                    ? distMm * 1000.0 / vOfSpeed[sNext]
+                                    : calcSegmentTimeMs(positions, speeds, grid[pPrev], grid[pNext], sNext);
+                                if (minSegMs > 0.0 && segMs < minSegMs) continue;
+
+                                StateVec& dst = dp[k][pNext][sNext];
+                                if (dst.empty() && dst.capacity() < 8) dst.reserve(8);
+
+                                for (int curIdx = 0; curIdx < static_cast<int>(curList.size()); curIdx++)
+                                {
+                                    const Candidate& cur = curList[curIdx];
+                                    const double newAccum = cur.accumTime + segMs;
+
+                                    // Mean source velocity over this segment (full interval)
+                                    const int tA = std::clamp(static_cast<int>(std::round(cur.accumTime)), 0, totalDurMs);
+                                    const int tB = std::clamp(static_cast<int>(std::round(newAccum)), 0, totalDurMs);
+                                    const double newSrcVelMm = (tB > tA)
+                                        ? (refMmLut[tB] - refMmLut[tA]) / ((tB - tA) / 1000.0)
+                                        : cur.srcVelMm;
+
+                                    // Direction constraint: compare physical source acceleration with speed change
+                                    if (enableSecondDerivativeCheck && sNext != sPrev)
+                                    {
+                                        const double srcAccRaw = newSrcVelMm - cur.srcVelMm;
+                                        const double srcPhysAcc = directionUp ? srcAccRaw : -srcAccRaw;
+                                        if (srcPhysAcc > kDirEps && vOfSpeed[sNext] < vOfSpeed[sPrev]) continue;
+                                        if (srcPhysAcc < -kDirEps && vOfSpeed[sNext] > vOfSpeed[sPrev]) continue;
+                                    }
+
+                                    double newShapeSumSq = cur.shapeSumSq;
+                                    if (!isLast)
+                                    {
+                                        double refMm;
+                                        if (OPT_REF_LUT)
+                                        {
+                                            int rel = static_cast<int>(std::round(newAccum));
+                                            if (rel < 0) rel = 0;
+                                            else if (rel > totalDurMs) rel = totalDurMs;
+                                            refMm = refMmLut[rel];
+                                        }
+                                        else
+                                        {
+                                            const int tActual = std::clamp(
+                                                tStart + static_cast<int>(std::round(newAccum)),
+                                                tStart, tEnd);
+                                            const double sRef = sampleOriginSecondAt(origin, tActual);
+                                            refMm = std::clamp(sRef, 0.0, 100.0) / 100.0 * mt;
+                                        }
+                                        const double shapeErr = gridMm[pNext] - refMm;
+                                        newShapeSumSq += shapeErr * shapeErr;
+                                    }
+
+                                    dst.push_back({
+                                        newAccum, newShapeSumSq, newSrcVelMm, pPrev, sPrev, curIdx
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Prune all touched states for step k, build the active list.
+            activeCur.reserve(P * S);
+            for (int p = 0; p < P; p++)
+                for (int s = 0; s < S; s++)
+                {
+                    StateVec& vec = dp[k][p][s];
+                    if (vec.empty()) continue;
+                    prunePareto(vec);
+                    if (!vec.empty()) activeCur.push_back(p * S + s);
+                }
+            activePrev.swap(activeCur);
+        }
+
+        // -----------------------------------------------------------------
+        // Select the best final candidate
+        // -----------------------------------------------------------------
+        double bestFinalCost = std::numeric_limits<double>::infinity();
+        int bestFinalS = -1, bestFinalIdx = -1;
+
+        for (int s = 0; s < S; s++)
+        {
+            const StateVec& finalList = dp[numSteps][P - 1][s];
+            for (int idx = 0; idx < static_cast<int>(finalList.size()); idx++)
+            {
+                const Candidate& cand = finalList[idx];
+                const double finalAccum = cand.accumTime;
+
+                // RMSE over intermediate boundaries (numSteps - 1 boundaries)
+                double shapeCost = 0.0;
+                if (numSteps > 1)
+                {
+                    const double rmse = std::sqrt(cand.shapeSumSq / (numSteps - 1));
+                    shapeCost = wShape * rmse;
+                }
+
+                // Threshold time cost
+                double timeCost = 0.0;
+                const double absDev = std::abs(finalAccum - totalMsVal);
+                if (absDev > maxTimeDeviationMs)
+                {
+                    const double excess = absDev - maxTimeDeviationMs;
+                    timeCost = wTime * excess * excess;
+                }
+
+                const double finalCost = shapeCost + timeCost;
+                if (finalCost < bestFinalCost)
+                {
+                    bestFinalCost = finalCost;
+                    bestFinalS = s;
+                    bestFinalIdx = idx;
+                }
+            }
+        }
+
+        if (bestFinalS < 0) return false;
+
+        // -----------------------------------------------------------------
+        // Backtrack to recover the optimal chain
+        // -----------------------------------------------------------------
+        std::vector<Segment> segs(numSteps);
+        int curP = P - 1;
+        int curS = bestFinalS;
+        int curIdx = bestFinalIdx;
+
+        for (int k = numSteps; k >= 1; k--)
+        {
+            const Candidate& node = dp[k][curP][curS][curIdx];
+            const int prevP = node.prevPosIdx;
+            const int prevS = node.prevSpeed;
+
+            segs[k - 1].dev_pos   = grid[curP];
+            segs[k - 1].dev_speed = curS;
+            const double distMm = (prevP >= 0)
+                ? std::abs(gridMm[curP] - gridMm[prevP]) : 0.0;
+            segs[k - 1].time_ms = (distMm > 1e-9)
+                ? distMm * 1000.0 / vOfSpeed[curS] : 0.0;
+
+            curP = prevP;
+            curS = prevS;
+            curIdx = node.prevIdx;
+        }
+
+        outSegments = std::move(segs);
+
+        // =============================================================
+        // Diagnostic log: source-curve derivatives vs planned segments
+        // (runs after backtrack; O(numSteps) — negligible cost)
+        // =============================================================
+        if (p_res_details)
+        {
+            *p_res_details += QString("[DP DIAG] INPUT: posStart=%1 posEnd=%2 tStart=%3 tEnd=%4 maxDev=%5 numSegs=%6 minSegDur=%7 maxOrigSpdDiff=%8 maxTimeDev=%9 enableSecondDerivativeCheck=%10\n")
+                .arg(posStart).arg(posEnd)
+                .arg(tStart).arg(tEnd)
+                .arg(maxDev).arg(numSegs)
+                .arg(minSegmentDurationMs)
+                .arg(maxOriginSpeedDiff, 0, 'f', 4)
+                .arg(maxTimeDeviationMs, 0, 'f', 4)
+                .arg(enableSecondDerivativeCheck);
+
+            // Dump all origin points: {t: posFun:}
+            {
+                QString pts;
+                for (const auto& p : origin)
+                    pts += QString("{t:%1 funPos:%2} ").arg(p.first).arg(100.0 - p.second, 0, 'f', 1);
+                *p_res_details += QString("[DP DIAG] ORIGIN(%1 points): %2\n").arg(origin.size()).arg(pts);
+            }
+
+            auto fmtTime = [](int tMs) -> QString {
+                const int h  = tMs / 3600000;
+                const int m  = (tMs / 60000) % 60;
+                const int s  = (tMs / 1000) % 60;
+                const int ms = tMs % 1000;
+                return QString("%1:%2:%3:%4")
+                    .arg(h)
+                    .arg(m, 2, 10, QChar('0'))
+                    .arg(s, 2, 10, QChar('0'))
+                    .arg(ms, 3, 10, QChar('0'));
+            };
+
+            // Cumulative time at each segment boundary
+            std::vector<int> segT(numSteps + 1);
+            segT[0] = tStart;
+            for (int i = 0; i < numSteps; i++)
+                segT[i + 1] = segT[i] + static_cast<int>(std::round(outSegments[i].time_ms));
+
+            // Source funscript position (0..100) at each boundary
+            std::vector<double> srcPos(numSteps + 1);
+            for (int i = 0; i <= numSteps; i++)
+                srcPos[i] = sampleOriginSecondAt(origin, segT[i]);
+
+            // Average source velocity (funscript units/s) per segment interval
+            std::vector<double> srcVelAvg(numSteps);
+            for (int i = 0; i < numSteps; i++)
+            {
+                const double dur = static_cast<double>(segT[i + 1] - segT[i]);
+                srcVelAvg[i] = (dur > 1e-6)
+                    ? (srcPos[i + 1] - srcPos[i]) / (dur / 1000.0)
+                    : 0.0;
+            }
+
+            for (int i = 0; i < numSteps; i++)
+            {
+                const int startDevPos = (i == 0) ? posStart : outSegments[i - 1].dev_pos;
+                const double velStart = srcVelAvg[(i > 0) ? (i - 1) : i];
+                const double velEnd   = srcVelAvg[i];
+                const double durSec   = static_cast<double>(segT[i + 1] - segT[i]) / 1000.0;
+                const double velAcc   = (durSec > 1e-6) ? (velEnd - velStart) / durSec : 0.0;
+                // Annotation: source interval used for velStart
+                const int vs = (i > 0) ? (i - 1) : i;
+                const QString vsAnn = QString("{srcT=[%1..%2] srcFunPos=[%3..%4]}")
+                    .arg(fmtTime(segT[vs])).arg(fmtTime(segT[vs + 1]))
+                    .arg(100 - srcPos[vs], 0, 'f', 1).arg(100 - srcPos[vs + 1], 0, 'f', 1);
+
+                // Annotation: source interval used for velEnd
+                const QString veAnn = QString("{srcT=[%1..%2] srcFunPos=[%3..%4]}")
+                    .arg(fmtTime(segT[i])).arg(fmtTime(segT[i + 1]))
+                    .arg(100 - srcPos[i], 0, 'f', 1).arg(100 - srcPos[i + 1], 0, 'f', 1);
+
+                const double startFunPos = 100.0 - secondForDevPos(positions, static_cast<double>(startDevPos), maxDev);
+                const double endFunPos   = 100.0 - secondForDevPos(positions, static_cast<double>(outSegments[i].dev_pos), maxDev);
+
+                const QString line =
+                    QString("[DP DIAG] seg %1/%2: t=[%3..%4] dur=%5ms dev_pos=[%6..%7] funPos=[%8..%9] dev_speed=%10 ")
+                        .arg(i).arg(numSteps)
+                        .arg(fmtTime(segT[i])).arg(fmtTime(segT[i + 1]))
+                        .arg(static_cast<int>(outSegments[i].time_ms))
+                        .arg(startDevPos).arg(outSegments[i].dev_pos)
+                        .arg(startFunPos, 0, 'f', 1).arg(endFunPos, 0, 'f', 1)
+                        .arg(outSegments[i].dev_speed)
+                    + QString("srcVel=[%1%2 %3..%4%5 %6] srcVelAcc=%7")
+                        .arg(velStart >= 0 ? "+" : "").arg(velStart, 0, 'f', 3).arg(vsAnn)
+                        .arg(velEnd >= 0 ? "+" : "").arg(velEnd, 0, 'f', 3).arg(veAnn)
+                        .arg(velAcc, 0, 'f', 4);
+
+                *p_res_details += line + "\n";
+            }
+
+            // PER-SEGMENT VERDICT: if dev_speed changes, direction must match srcVelAcc direction
+            if (enableSecondDerivativeCheck)
+            {
+                int firstMismatchSeg = -1;
+                for (int i = 1; i < numSteps; i++)
+                {
+                    const int prevSpd = outSegments[i - 1].dev_speed;
+                    const int curSpd  = outSegments[i].dev_speed;
+                    if (curSpd == prevSpd) continue; // no speed change — always allowed
+
+                    // Source physical acceleration direction for this segment
+                    const double srcAccRaw = srcVelAvg[i] - srcVelAvg[i - 1];
+                    const double srcPhysAcc = directionUp ? srcAccRaw : -srcAccRaw;
+                    if (std::abs(srcPhysAcc) < 1e-9) continue; // source flat — no constraint
+
+                    const bool srcAccel = (srcPhysAcc > 0);
+                    const bool resAccel = (curSpd > prevSpd);
+                    if (srcAccel != resAccel)
+                    {
+                        firstMismatchSeg = i;
+                        break;
+                    }
+                }
+
+                if (firstMismatchSeg >= 0)
+                {
+                    const int i = firstMismatchSeg;
+                    const double srcAccRaw = srcVelAvg[i] - srcVelAvg[i - 1];
+                    const double srcPhysAcc = directionUp ? srcAccRaw : -srcAccRaw;
+                    *p_res_details +=
+                        QString("[DP DIAG] VERDICT: FIRST MISMATCH at seg %1/%2 "
+                                "(dev_speed %3->%4, srcPhysAcc=%5%6)\n")
+                            .arg(i).arg(numSteps)
+                            .arg(outSegments[i - 1].dev_speed)
+                            .arg(outSegments[i].dev_speed)
+                            .arg(srcPhysAcc >= 0 ? "+" : "")
+                            .arg(srcPhysAcc, 0, 'f', 2);
+                }
+                else
+                {
+                    *p_res_details +=
+                        "[DP DIAG] VERDICT: MATCH (all speed-change directions align with srcVelAcc)\n";
+                }
+            }
+        }
+
+        return true;
+    }
+
+    // -----------------------------------------------------------------
+
+    inline int getMaxSegs(int maxSegs, int posStart, int posEnd, int tStart, int tEnd, int minSegmentDurationMs)
+    {
+        int realMaxSegs = std::min( { std::abs(posEnd - posStart) / 10, (tEnd - tStart) / minSegmentDurationMs, maxSegs } );
+        return realMaxSegs;
+    }
+
+    // -----------------------------------------------------------------
+
+    inline bool getBestHalfStrokeDP(
+        const std::vector<QPair<int, double>>& positions,
+        const std::vector<QPair<int, double>>& speeds,
+        const std::vector<QPair<int, double>>& origin,
+        int posStart, int posEnd,
+        int tStart, int tEnd,
+        int maxDev,
+        int maxSegs,
+        std::vector<Segment>& outSegments,
+        int minSegmentDurationMs,
+        double maxOriginSpeedDiff,
+        double maxPlannedTimeDeviationMs,
+        double maxNormResultTimeDeviationMs)
+    {
+        double bestAccum = 0.0;
+        int bestDev = INT_MAX;
+        int realMaxSegs = getMaxSegs(maxSegs, posStart, posEnd, tStart, tEnd, minSegmentDurationMs);
+
+        outSegments.clear();
+        if (realMaxSegs < 1)
+            return false;
+
+        std::vector<QPair<int, double>> origin_upd;
+        origin_upd.reserve(origin.size() + 2);
+
+        {
+            const int N = origin.size();
+            int i, j, strokeIdStart = -1, strokeIdEnd = -1;
+
+            for (i = 0; i < N; i++)
+            {
+                if (origin[i].first >= tStart) { strokeIdStart = i; break; }
+            }
+            if (strokeIdStart == -1)
+                return false;
+
+            for (i = strokeIdStart; i < N; i++)
+            {
+                if (origin[i].first >= tEnd) { strokeIdEnd = i; break; }
+            }
+            if (strokeIdEnd == -1)
+                return false;
+
+            origin_upd.insert(origin_upd.end(), origin.begin(), origin.begin() + strokeIdStart);
+            if (origin[strokeIdStart].first != tStart)
+            {
+                double pos = std::clamp(sampleOriginSecondAt(origin, tStart), 0.0, 100.0);
+                origin_upd.emplace_back(tStart, pos);
+            }
+            if (strokeIdStart < strokeIdEnd)
+            {
+                origin_upd.insert(origin_upd.end(), origin.begin() + strokeIdStart, origin.begin() + strokeIdEnd);
+            }
+            if (origin[strokeIdEnd].first != tEnd)
+            {
+                double pos = std::clamp(sampleOriginSecondAt(origin, tEnd), 0.0, 100.0);
+                origin_upd.emplace_back(tEnd, pos);
+            }
+            origin_upd.insert(origin_upd.end(), origin.begin() + strokeIdEnd, origin.end());
+        }
+
+        for (int numSegs = realMaxSegs; numSegs >= 1; numSegs--)
+        {
+            std::vector<Segment> cand;
+            QString res_details;
+            if (!planHalfStrokeDP(positions, speeds, origin_upd, posStart, posEnd,
+                tStart, tEnd, maxDev, numSegs, cand,
+                minSegmentDurationMs, maxOriginSpeedDiff, maxPlannedTimeDeviationMs))
+                continue;
+            if (cand.empty())
+                continue;
+
+            double acc = 0.0;
+            for (const auto& seg : cand) acc += seg.time_ms;
+            const int dev = std::abs((int)acc - (tEnd - tStart));
+            if (dev < bestDev)
+            {
+                bestDev = dev;
+                bestAccum = acc;
+                outSegments = cand;
+            }
+            if (bestDev <= maxNormResultTimeDeviationMs)
+                break; // good enough
+        }
+
+        if (outSegments.size() == 0)
+            return false;
+
+        return true;
     }
 
     // -----------------------------------------------------------------
@@ -316,604 +1122,323 @@ namespace FredorchSplinePlanner
     //
     // Returns true if a valid chain was found; outSegments is filled with
     // the optimal sequence.
-    inline bool planHalfStrokeDP(
+    inline bool planHalfStrokeDPHoldZones(
         const std::vector<QPair<int, double>>& positions,
         const std::vector<QPair<int, double>>& speeds,
         const std::vector<QPair<int, double>>& origin,
         int posStart, int posEnd,
         int tStart, int tEnd,
         int maxDev,
-        int numSegs,
         int minPlateauMs,
         std::vector<Segment>& outSegments,
-        bool allow_hold_zone = true,
         int maxMoveSegsBetweenHolds = 4,
-        double minMoveSegMs = 250.0,
+        int minMoveSegsMs = 250,
         int minSegmentDurationMs = 60,
-        double maxOriginSpeedDiff = 1.25)
+        double maxOriginSpeedDiff = 1.25,
+        double maxPlannedTimeDeviationMs = 10.0,
+        double maxNormResultTimeDeviationMs = 30.0)
     {
+
+        // temporal
+        /*if (tStart == 2220442)
+        {
+            tStart = tStart;
+        }*/
+
         outSegments.clear();
-        if (numSegs < 1) numSegs = 1;
-        if (minPlateauMs < 1) minPlateauMs = 1;
         if (speeds.empty() || positions.empty()) return false;
 
-        const bool directionUp = (posEnd >= posStart);
-        const auto grid = gridBetween(positions, posStart, posEnd, maxDev);
-
-        // Degenerate: only one grid point (start == end) — the device does
-        // not move, so the whole stroke is a single hold (full stop) section.
-        if (grid.size() < 2)
-        {
-            outSegments.push_back({posEnd, DEVICE_STOP_SPEED, static_cast<double>(tEnd - tStart)});
-            return true;
-        }
-
-        const int P = static_cast<int>(grid.size());
-        const int S = static_cast<int>(speeds.size());
-        const int numSteps = numSegs;
-
-        // Hold (stop) variants: horizontal sections with discrete durations
-        // [minPlateauMs .. strokeDuration] stepped by kHoldDurStepMs:
-        //   minPlateauMs, minPlateauMs + kHoldDurStepMs, ..., <= strokeDuration
-        // Each variant is an extra state column in the DP (indices S .. S+H-1).
-        // If the stroke is shorter than minPlateauMs, holds are impossible
-        // (H = 0) and the DP behaves exactly as before.
-        // A smaller step gives the DP finer control over hold duration, so it
-        // can trim the trailing hold to free exactly the time a slow final move
-        // needs (instead of being stuck on a 50 ms grid).
-        constexpr int kHoldDurStepMs = 25;
-        const int strokeDurMs = (tEnd > tStart) ? (tEnd - tStart) : 0;
-        const int H = (allow_hold_zone && strokeDurMs >= minPlateauMs)
-            ? (static_cast<int>((strokeDurMs - minPlateauMs) / kHoldDurStepMs) + 1)
-            : 0;
-        const int ST = S + H; // total speed state count (real + hold variants)
-        std::vector<double> holdDur(H);
-        for (int h = 0; h < H; h++)
-            holdDur[h] = static_cast<double>(minPlateauMs + h * kHoldDurStepMs);
-
-        // mm at each grid point
-        std::vector<double> gridMm(P);
-        for (int i = 0; i < P; i++)
-            gridMm[i] = mmForDevPos(positions, static_cast<double>(grid[i]));
+        const int totalDurMs = (tEnd > tStart) ? (tEnd - tStart) : 0;
+        if (totalDurMs <= 0) return false;
 
         const double mt = mmTotal(positions, maxDev);
+        if (mt <= 1e-6) return false;
 
-        const double mmLo = std::min(gridMm[0], gridMm[P - 1]);
-        const double mmHi = std::max(gridMm[0], gridMm[P - 1]);
+        if (posStart == posEnd)
+            return false;
 
-        // Precompute reference mm at each step using UNIFORM time intervals.
-        // Using actual accumulated time (newAccum) creates a self-reinforcing
-        // feedback loop: slow speed → small newAccum → target near start →
-        // small shape error → DP stays slow. Uniform time gives the DP a
-        // fixed target to chase, while the time penalty (wTime) pulls
-        // accumulated time toward the target.
-        std::vector<double> refMmAtStep(numSteps + 1);
-        refMmAtStep[0]       = gridMm[0];       // mm at posStart
-        refMmAtStep[numSteps] = gridMm[P - 1];  // mm at posEnd
-        for (int k = 1; k < numSteps; k++)
+        // If the window cannot fit a move + a hold + a move, fall back to a
+        // plain DP plan (no hold zone).
+        if (totalDurMs < (minPlateauMs + minMoveSegsMs))
         {
-            const int tk = tStart + static_cast<int>(
-                std::round(static_cast<double>(tEnd - tStart) * k / numSteps));
-            const double sRef = sampleOriginSecondAt(origin, tk);
-            double mmRef = std::clamp(sRef, 0.0, 100.0) / 100.0 * mt;
-            mmRef = std::clamp(mmRef, mmLo, mmHi);
-            refMmAtStep[k] = mmRef;
+            return getBestHalfStrokeDP(positions, speeds, origin, posStart, posEnd,
+                tStart, tEnd, maxDev, maxMoveSegsBetweenHolds, outSegments,
+                minSegmentDurationMs, maxOriginSpeedDiff, maxPlannedTimeDeviationMs,
+                maxNormResultTimeDeviationMs);
         }
 
-        // Precompute reference SPEED at each step from the origin trajectory.
-        // This encodes the S-curve profile: slow start, fast middle, slow end.
-        // The DP will naturally pick low speeds at edges and high in the middle.
-        std::vector<double> refSpeedAtStep(numSteps + 1);
-        refSpeedAtStep[0] = 0.0;
-        for (int k = 1; k <= numSteps; k++)
+        // Minimum device speed (mm/s) — the slowest available speed index. The
+        // device cannot move slower than this, so a reference plateau below it
+        // is effectively emulated as a hold.
+        const double minDeviceSpeed = speeds.front().second;
+
+        // ------------------------------------------------------------------
+        // Step 1: search for a hold zone (plateau) starting from tStart in
+        // 10 ms steps. We look for the first interval of length minPlateauMs
+        // whose average reference speed is below the minimum device speed.
+        // If no such interval exists, we fall back to the interval with the
+        // lowest average reference speed over the whole window.
+        // ------------------------------------------------------------------
+        int holdT = -1, minAvgSpeedT = -1;
+        int holdEnd = -1;
+        int holdDev;
+        double minAvgSpeed = DBL_MAX;
+
+        for (int t = tStart; t + minPlateauMs <= tEnd; t += 10)
         {
-            const int tK  = tStart + static_cast<int>(
-                std::round(static_cast<double>(tEnd - tStart) * k / numSteps));
-            const int tKm = tStart + static_cast<int>(
-                std::round(static_cast<double>(tEnd - tStart) * (k - 1) / numSteps));
-            const double mmK  = std::clamp(sampleOriginSecondAt(origin, tK), 0.0, 100.0) / 100.0 * mt;
-            const double mmKm = std::clamp(sampleOriginSecondAt(origin, tKm), 0.0, 100.0) / 100.0 * mt;
-            const double dtMs = static_cast<double>(tK - tKm);
-            refSpeedAtStep[k] = (dtMs > 0.0) ? std::abs(mmK - mmKm) / (dtMs / 1000.0) : 0.0;
-        }
+            const double mm1 = std::clamp(sampleOriginSecondAt(origin, t), 0.0, 100.0) / 100.0 * mt;
+            const double mm2 = std::clamp(sampleOriginSecondAt(origin, t + minPlateauMs), 0.0, 100.0) / 100.0 * mt;
+            const double dtS = static_cast<double>(minPlateauMs) / 1000.0;
+            const double avgSpeed = (dtS > 1e-6) ? std::abs(mm2 - mm1) / dtS : 0.0;
 
-        // Precompute NON-UNIFORM time targets: for each grid position, find
-        // when the original trajectory reaches that mm value. This encodes the
-        // actual timing profile (slow parts take more time, fast parts less).
-        std::vector<double> targetTimeAtGridPos(P);
-        {
-            const double totalDur = static_cast<double>(tEnd - tStart);
-            targetTimeAtGridPos[0] = 0.0;
-            int gridIdx = 0;
-            double prevMm = std::clamp(sampleOriginSecondAt(origin, tStart), 0.0, 100.0) / 100.0 * mt;
-            for (int t = tStart + 33; t <= tEnd; t += 33)
+            if (avgSpeed < minAvgSpeed)
             {
-                double curMm = std::clamp(sampleOriginSecondAt(origin, t), 0.0, 100.0) / 100.0 * mt;
-                while (gridIdx + 1 < P)
-                {
-                    double nextGridMm = gridMm[gridIdx + 1];
-                    bool crossed = directionUp
-                        ? (prevMm < nextGridMm && curMm >= nextGridMm)
-                        : (prevMm > nextGridMm && curMm <= nextGridMm);
-                    if (!crossed) break;
-                    double range = curMm - prevMm;
-                    double frac = (std::abs(range) > 1e-9) ? (nextGridMm - prevMm) / range : 0.0;
-                    int crossTime = (t - 33) + static_cast<int>(std::round(33.0 * frac));
-                    targetTimeAtGridPos[gridIdx + 1] = static_cast<double>(crossTime - tStart);
-                    gridIdx++;
-                }
-                prevMm = curMm;
-            }
-            // Fill any remaining grid positions not crossed during scan
-            while (gridIdx + 1 < P)
-            {
-                targetTimeAtGridPos[gridIdx + 1] = totalDur;
-                gridIdx++;
-            }
-            // Ensure strictly increasing time targets
-            for (int i = 1; i < P; i++)
-            {
-                if (targetTimeAtGridPos[i] <= targetTimeAtGridPos[i - 1])
-                    targetTimeAtGridPos[i] = targetTimeAtGridPos[i - 1] + 1.0;
-            }
-            targetTimeAtGridPos[P - 1] = totalDur;
-        }
-
-        // Compute the maximum origin speed (mm/s) over [tStart, tEnd]
-        // to cap the planner's speed and prevent unrealistic velocity spikes
-        double maxOriginSpeedMmSec = 0.0;
-        {
-            double prevMm = std::clamp(sampleOriginSecondAt(origin, tStart), 0.0, 100.0) / 100.0 * mt;
-            // Sample at fine granularity (10ms steps) to catch speed peaks
-            for (int ts = tStart + 10; ts < tEnd; ts += 10)
-            {
-                double curMm = std::clamp(sampleOriginSecondAt(origin, ts), 0.0, 100.0) / 100.0 * mt;
-                double segMs = static_cast<double>(ts - (ts - 10));
-                double v = std::abs(curMm - prevMm) / (segMs / 1000.0);
-                if (v > maxOriginSpeedMmSec) maxOriginSpeedMmSec = v;
-                prevMm = curMm;
-            }
-            // Final interval
-            double lastMm = std::clamp(sampleOriginSecondAt(origin, tEnd), 0.0, 100.0) / 100.0 * mt;
-            double lastSegMs = static_cast<double>(tEnd - (tEnd - 10));
-            double lastV = std::abs(lastMm - prevMm) / (lastSegMs / 1000.0);
-            if (lastV > maxOriginSpeedMmSec) maxOriginSpeedMmSec = lastV;
-        }
-
-        // Speeds in mm/s (indexed by speed index)
-        std::vector<double> vOfSpeed(S);
-        for (int s = 0; s < S; s++)
-            vOfSpeed[s] = speeds[s].second;
-
-        // Pre-compute whether the reference is (nearly) stopped by the end
-        // of the stroke, to decide if a hold as the FINAL segment is
-        // acceptable. Probe point: the last origin point if it lies >= 50 ms
-        // before tEnd; otherwise the second-to-last point; fallback: the
-        // very last point.
-        bool penalizeFinalHold = false;
-        {
-            const double zeroSpeed = vOfSpeed.front();
-            const double mmEnd = std::clamp(
-                sampleOriginSecondAt(origin, tEnd), 0.0, 100.0) / 100.0 * mt;
-            const int nOrigin = static_cast<int>(origin.size());
-            const QPair<int, double>* probe = NULL;
-            for (int i = origin.size() - 2; i >= 0; i--)
-            {
-                if ((tEnd - origin[i].first) >= 50)
-                {
-                    probe = &origin[i];
-                    break;
-                }
-            }
-            if (!probe)
-            {
-                if (nOrigin >= 3)
-                {
-                    probe = &origin[nOrigin - 3];
-                }
-                else if (nOrigin >= 2)
-                {
-                    probe = &origin[nOrigin - 2];
-                }
+                minAvgSpeed = avgSpeed;
+                minAvgSpeedT = t;
             }
 
-            if (probe)
+            if (avgSpeed < minDeviceSpeed)
             {
-                const int dtProbe = tEnd - probe->first;
-                if (dtProbe > 0 && zeroSpeed > 0.0)
-                {
-                    const double mmProbe = std::clamp(
-                        sampleOriginSecondAt(origin, probe->first), 0.0, 100.0) / 100.0 * mt;
-                    const double endSpeed =
-                        std::abs(mmEnd - mmProbe) / (static_cast<double>(dtProbe) / 1000.0);
-                    // A final hold is only acceptable when the reference moves
-                    // slower than 2/3 of the device's zero (slowest) speed.
-                    penalizeFinalHold = (endSpeed >= (2.0 / 3.0) * zeroSpeed);
-                }
+                holdT = t;
+                break;
             }
         }
 
-        // Limit max speed for very short amplitudes (anti-bounce protection)
-        int maxSafeSpeed = S - 1;
-        const double amplitudeMm = std::abs(gridMm[P - 1] - gridMm[0]);
-        if (amplitudeMm <= 15.0)
-            maxSafeSpeed = std::min(maxSafeSpeed, 8);
+        if (holdT < 0)
+            holdT = minAvgSpeedT;
 
-        // Cap speed by origin's max speed with 25% margin to prevent
-        // the DP from using speeds the original trajectory never reaches
-        if (maxOriginSpeedMmSec > 0.0)
+        if (holdT < 0)
+            return false;   // could not find any candidate interval
+
+        if (holdT + minPlateauMs + minMoveSegsMs > tEnd)
         {
-            const double originSpeedCap = std::max(vOfSpeed.front(), maxOriginSpeedMmSec * maxOriginSpeedDiff);
-            for (int s = S - 1; s > 0; s--)
+            int diff = holdT + minPlateauMs + minMoveSegsMs - tEnd;
+            if (diff >= minMoveSegsMs / 2)
             {
-                if (vOfSpeed[s] > originSpeedCap)
-                    maxSafeSpeed = std::min(maxSafeSpeed, s - 1);
+                holdT = tEnd - minPlateauMs;
+            }
+            else
+            {
+                if (holdT - tStart >= minMoveSegsMs + diff)
+                {
+                    holdT -= diff;
+                }
                 else
-                    break;
-            }
-        }
-
-        // -----------------------------------------------------------------
-        // Consecutive-move-segment limit (applied only when H > 0).
-        // Between any two holds (or stroke boundaries) the DP may use at
-        // most maxMoveSegsBetweenHolds move segments in a row.
-        // -----------------------------------------------------------------
-        const int maxConsecLimit = (H > 0 && maxMoveSegsBetweenHolds > 0)
-            ? std::min(numSteps, maxMoveSegsBetweenHolds)
-            : numSteps;
-
-        // -----------------------------------------------------------------
-        // DP tables: dp[step][posIdx][speed][consecMoves]
-        // -----------------------------------------------------------------
-        struct DpNode
-        {
-            double cost = std::numeric_limits<double>::infinity();
-            double accumTime = 0.0;
-            int prevPosIdx = -1;
-            int prevSpeed = -1;
-            int prevConsec = -1;
-        };
-
-        std::vector<std::vector<std::vector<std::vector<DpNode>>>> dp(
-            numSteps + 1,
-            std::vector<std::vector<std::vector<DpNode>>>(
-                P,
-                std::vector<std::vector<DpNode>>(
-                    ST,
-                    std::vector<DpNode>(maxConsecLimit + 1))));
-
-        // Init: step 0, posIdx 0 (grid[0] == posStart), any speed, consecMoves = 0
-        for (int s = 0; s <= maxSafeSpeed; s++)
-        {
-            dp[0][0][s][0].cost = 0.0;
-            dp[0][0][s][0].accumTime = 0.0;
-            dp[0][0][s][0].prevPosIdx = -1;
-            dp[0][0][s][0].prevSpeed = -1;
-            dp[0][0][s][0].prevConsec = -1;
-        }
-
-        // Weights of the objective function.
-        // TIME is the primary criterion: the device must finish its stroke at
-        // the original peak time (you cannot stretch the result afterwards, the
-        // device physically covers each segment in a fixed real time). The shape
-        // is already encoded in targetTimeAtGridPos / refMmAtStep, so the
-        // speed-profile term is kept near-zero to avoid pulling the accumulated
-        // time away from the target.
-        constexpr double wShape = 1.0;   // shape fidelity (mm error squared)
-        constexpr double wTime  = 8.0;   // time fidelity (ms error squared) — DOMINANT
-        constexpr double wJerk  = 0.002; // smoothness (delta-v squared)
-
-        const double totalMs = static_cast<double>(tEnd - tStart);
-        const double idealStepMs = totalMs / numSteps;
-
-        // Minimum duration of a single move segment (ms), applied only when
-        // hold zones are available (H > 0). Clamped to totalMs so that
-        // ultra-short strokes don't make the DP infeasible.
-        const double effectiveMinMoveMs = (H > 0 && minMoveSegMs > 0.0)
-            ? std::min(minMoveSegMs, totalMs)
-            : 0.0;
-
-        // Minimum duration of ANY move segment (unconditional, not tied to H > 0).
-        // Prevents the DP from producing ultra-short "micro" segments that the
-        // physical actuator cannot execute reliably. Clamped to totalMs.
-        const double minSegMs = (minSegmentDurationMs > 0)
-            ? std::min(static_cast<double>(minSegmentDurationMs), totalMs)
-            : 0.0;
-
-        // -----------------------------------------------------------------
-        // Peak smoothness detection
-        // -----------------------------------------------------------------
-        // If the original trajectory decelerates significantly in the last
-        // 100ms before the peak, mark it as a "smooth peak" and cap the
-        // speed on the final two segments to encourage gradual
-        // deceleration into the direction change.
-        bool isSmoothPeak = false;
-        int maxEndSpeed = maxSafeSpeed;
-        {
-            const int checkMs = 66; // ~2 video frames
-            if (totalMs > static_cast<double>(checkMs) * 2.0 && maxOriginSpeedMmSec > 1.0)
-            {
-                const double mmAtEnd      = std::clamp(sampleOriginSecondAt(origin, tEnd), 0.0, 100.0) / 100.0 * mt;
-                const double mmAtEndMinus = std::clamp(sampleOriginSecondAt(origin, tEnd - checkMs), 0.0, 100.0) / 100.0 * mt;
-                const double lastSegMm    = std::abs(mmAtEnd - mmAtEndMinus);
-                const double lastSegSpeed = lastSegMm / (static_cast<double>(checkMs) / 1000.0);
-                const double peakDecelFactor = std::min(1.0, lastSegSpeed / maxOriginSpeedMmSec);
-                if (peakDecelFactor < 0.6)
                 {
-                    isSmoothPeak = true;
-                    const double endSpeedCap = std::max(vOfSpeed.front(), maxOriginSpeedMmSec * peakDecelFactor * 1.5);
-                    for (int s = S - 1; s > 0; s--)
-                    {
-                        if (vOfSpeed[s] > endSpeedCap)
-                            maxEndSpeed = std::min(maxEndSpeed, s - 1);
-                        else
-                            break;
-                    }
+                    holdT = tEnd - minPlateauMs;
                 }
             }
         }
 
-        // Gear ladder: limit speed index jumps between consecutive real
-        // speed states. Not applied to hold (stop) states: the actuator may
-        // stop from and resume at any speed.
-        constexpr int maxDeltaS = 3;
+        if (holdT - tStart < minMoveSegsMs)
+            holdT = tStart + minMoveSegsMs;
 
-        for (int k = 1; k <= numSteps; k++)
+        holdEnd = holdT + minPlateauMs;
+
+        // ------------------------------------------------------------------
+        // Step 2: build the left move + hold zone.
+        //
+        // ------------------------------------------------------------------
         {
-            // On the last step, must land exactly on P-1 (grid[P-1] == posEnd)
-            const int pNextBegin = (k == numSteps) ? (P - 1) : 0;
-            const int pNextEnd   = P;
+            std::vector<Segment> leftSegs;
+            double holdDurationMs;
+            int v1 = devPosForSecond(positions, sampleOriginSecondAt(origin, holdT), maxDev);
+            int v2 = devPosForSecond(positions, sampleOriginSecondAt(origin, holdEnd), maxDev);
+            holdDev = (v1 + v2) / 2;
+            holdDev -= holdDev % 10;
 
-            for (int pPrev = 0; pPrev < P; pPrev++)
+            const int dirSign = (posEnd >= posStart) ? 1 : -1;
+
+            if (holdDev == posStart)
             {
-                for (int sPrev = 0; sPrev < ST; sPrev++)
+                holdDev = std::clamp(posStart + dirSign * 10, 0, maxDev);
+            }
+
+            if (holdDev == posEnd)
+                holdEnd = tEnd;
+
+            //const double startMm = mmForDevPos(positions, static_cast<double>(posStart));
+            const double holdMm = mmForDevPos(positions, static_cast<double>(holdDev));
+            const double holdSecond = std::clamp(holdMm / mt * 100.0, 0.0, 100.0);
+
+            // Find the absolute time when the origin curve reaches the hold zone
+            int tReachAbs = -1;
+            for (int t = tStart; t <= tEnd; t += 10)
+            {
+                const double s = sampleOriginSecondAt(origin, t);
+                if (dirSign > 0)
                 {
-                    for (int curConsec = 0; curConsec <= maxConsecLimit; curConsec++)
+                    if (s >= holdSecond) { tReachAbs = t; break; }
+                }
+                else
+                {
+                    if (s <= holdSecond) { tReachAbs = t; break; }
+                }
+            }
+
+            if (tReachAbs < 0)
+                tReachAbs = tEnd;
+
+            if (tReachAbs > holdEnd)
+                holdEnd = tReachAbs;
+
+            if (holdEnd + minMoveSegsMs > tEnd)
+            {
+                int diff = holdEnd + minMoveSegsMs - tEnd;
+                if (diff >= minMoveSegsMs / 2)
+                {
+                    holdEnd = tEnd;
+                    holdDev = posEnd;
+                }
+                else
+                {
+                    holdEnd -= diff;
+                }
+            }
+
+            if (!getBestHalfStrokeDP(positions, speeds, origin, posStart, holdDev,
+                tStart, holdT, maxDev, maxMoveSegsBetweenHolds, leftSegs,
+                minSegmentDurationMs, maxOriginSpeedDiff, maxPlannedTimeDeviationMs,
+                maxNormResultTimeDeviationMs))
+                return false;
+
+            double leftAccum = 0.0;
+            for (const auto& s : leftSegs) leftAccum += s.time_ms;
+
+            holdT = tStart + static_cast<int>(std::lround(leftAccum));
+
+            if (holdEnd - holdT < minPlateauMs)
+            {
+                int diff = minPlateauMs - (holdEnd - holdT);
+                if (holdEnd + minMoveSegsMs <= tEnd - diff)
+                {
+                    holdEnd += diff;
+                }
+                else
+                {
+                    // holdEnd cannot be extended further; accelerate leftSegs
+                    // (cyclically from the last segment) to pull holdT earlier,
+                    // then re-check the plateau condition each iteration.
+                    const int maxSpeedIdx = static_cast<int>(speeds.size()) - 1;
+                    int segIdx = static_cast<int>(leftSegs.size()) - 1;
+
+                    while (holdEnd - holdT < minPlateauMs)
                     {
-                        const DpNode& cur = dp[k - 1][pPrev][sPrev][curConsec];
-                        if (!std::isfinite(cur.cost)) continue;
-
-                        const bool prevIsHold = (sPrev >= S);
-
-                        // Apply a transition candidate: compute the step cost and
-                        // relax the target node. Hold states (sNext >= S) carry no
-                        // speed-profile / smooth-peak penalty; dv is zero at stop
-                        // boundaries (arrive / leave a hold at any speed).
-                        auto relax = [&](int pNext, int sNext, double segMs, double dv, int nextConsec)
+                        // Find the next segment (cyclic, from the end) whose
+                        // speed can still be increased.
+                        bool accelerated = false;
+                        for (int i = 0; i < static_cast<int>(leftSegs.size()); ++i)
                         {
-                            const double newAccum = cur.accumTime + segMs;
-
-                            // Shape error: evaluate reference at the ACTUAL accumulated
-                            // time, not the uniform step grid. This is critical when
-                            // hold segments are present: the uniform grid (tk) would
-                            // advance by 1 step regardless of whether the device moved
-                            // or held, producing a wrong target position.
-                            const int tActual = std::clamp(
-                                tStart + static_cast<int>(std::round(newAccum)), tStart, tEnd);
-                            const double sRefActual = sampleOriginSecondAt(origin, tActual);
-                            const double refMmActual = std::clamp(
-                                std::clamp(sRefActual, 0.0, 100.0) / 100.0 * mt, mmLo, mmHi);
-                            const double shapeErr = gridMm[pNext] - refMmActual;
-
-                            // Time error: only check on the FINAL step. Intermediate
-                            // steps (including hold segments where pNext == pPrev)
-                            // would get a spurious penalty because targetTimeAtGridPos
-                            // is unchanged while newAccum grows. This forced the DP
-                            // to avoid intermediate holds and pack time error into the
-                            // final step.
-                            double timeCost = 0.0;
-                            if (k == numSteps)
+                            if (leftSegs[segIdx].dev_speed < maxSpeedIdx)
                             {
-                                const double timeErr = newAccum - totalMs;
-                                timeCost = wTime * 5.0 * (timeErr * timeErr);
+                                int newS = leftSegs[segIdx].dev_speed + 1;
+                                leftSegs[segIdx].dev_speed = newS;
+
+                                // Full recalculation of time_ms via real mm distance
+                                int startPos = (segIdx == 0)
+                                    ? posStart
+                                    : leftSegs[segIdx - 1].dev_pos;
+                                const double distMm = std::abs(
+                                    mmForDevPos(positions, static_cast<double>(leftSegs[segIdx].dev_pos)) -
+                                    mmForDevPos(positions, static_cast<double>(startPos)));
+                                leftSegs[segIdx].time_ms =
+                                    distMm * 1000.0 / speeds[newS].second;
+
+                                accelerated = true;
+                                break;
                             }
-
-                            // Speed-profile penalty: kept near-zero. The S-curve
-                            // shape is already encoded in targetTimeAtGridPos
-                            // (non-uniform time targets per grid position), so a
-                            // strong speed penalty only fights the time term and
-                            // inflates the accumulated duration.
-                            double speedProfileCost = 0.0;
-                            double smoothPeakCost = 0.0;
-                            double finalHoldCost = 0.0;
-                            if (sNext >= S && k == numSteps && penalizeFinalHold)
-                            {
-                                // A hold as the final segment is a "free lunch"
-                                // (near-zero shape/time error under the x5 final-step
-                                // weight), so the DP tends to park at the end position.
-                                // Penalize it when the reference is still moving at
-                                // the end of the stroke. The penalty is calibrated to
-                                // the 70 ms end-deviation acceptance threshold: the
-                                // DP takes the final hold only when the no-hold final
-                                // time error would exceed ~70 ms. Scaling it by the
-                                // whole step duration instead (idealStepMs) made the
-                                // penalty dominate even legitimate >70 ms corrections
-                                // on long slow strokes and blocked the end hold.
-                                finalHoldCost = wTime * 5.0 * 70.0 * 70.0;
-                            }
-                            if (sNext < S)
-                            {
-                                // Speed-profile penalty: compare the device speed against
-                                // the ACTUAL local reference speed over this segment's real
-                                // time interval [tPrev, tActual]. This matters most in a
-                                // move/hold "staircase": the DP used to over-hold (a longer
-                                // pause lowers the instantaneous shape error) and then jump
-                                // to a high speed to catch up the time. The local reference
-                                // speed stays low (~the original slope), so a large speed
-                                // jump is now strongly penalized, while a slow-but-steady
-                                // speed 0 segment stays cheap.
-                                // The cost is integrated over the segment duration
-                                // (w * speedErr^2 * duration) so that one long move and
-                                // several short moves cost the same; otherwise the DP
-                                // would merge steps to collect fewer per-segment charges.
-                                const int tPrev = std::clamp(
-                                    tStart + static_cast<int>(std::round(cur.accumTime)), tStart, tEnd);
-                                const double sRefPrev = sampleOriginSecondAt(origin, tPrev);
-                                const double refMmPrev = std::clamp(
-                                    std::clamp(sRefPrev, 0.0, 100.0) / 100.0 * mt, mmLo, mmHi);
-                                const double localOriginSpeed = (segMs > 1.0)
-                                    ? std::abs(refMmActual - refMmPrev) / (segMs / 1000.0)
-                                    : 0.0;
-
-                                const double speedErr = vOfSpeed[sNext] - localOriginSpeed;
-                                speedProfileCost =
-                                    1.5 * (speedErr * speedErr) * (segMs / 1000.0);
-
-                                // Smooth peak: additional penalty above maxEndSpeed
-                                // on the last 2 segments to force gradual decel.
-                                if (isSmoothPeak && (k == numSteps || k == numSteps - 1))
-                                {
-                                    if (sNext > maxEndSpeed)
-                                        smoothPeakCost = 10.0 * (sNext - maxEndSpeed) * (sNext - maxEndSpeed);
-                                }
-                            }
-
-                            const double stepCost =
-                                wShape * (shapeErr * shapeErr) +
-                                timeCost +
-                                wJerk * (dv * dv) +
-                                speedProfileCost +
-                                smoothPeakCost +
-                                finalHoldCost;
-
-                            DpNode& nxt = dp[k][pNext][sNext][nextConsec];
-                            if (cur.cost + stepCost < nxt.cost)
-                            {
-                                nxt.cost = cur.cost + stepCost;
-                                nxt.accumTime = newAccum;
-                                nxt.prevPosIdx = pPrev;
-                                nxt.prevSpeed = sPrev;
-                                nxt.prevConsec = curConsec;
-                            }
-                        };
-
-                        if (prevIsHold)
-                        {
-                            // Leaving a hold: any real speed is allowed (no gear
-                            // ladder), no jerk penalty on the stop boundary.
-                            for (int pNext = pNextBegin; pNext < pNextEnd; pNext++)
-                            {
-                                if (pNext == pPrev) continue; // hold -> hold below
-                                // Strict monotonicity for move segments
-                                if (directionUp && grid[pNext] <= grid[pPrev]) continue;
-                                if (!directionUp && grid[pNext] >= grid[pPrev]) continue;
-
-                                for (int sNext = 0; sNext <= maxSafeSpeed; sNext++)
-                                {
-                                    const double segMs = calcSegmentTimeMs(
-                                        positions, speeds, grid[pPrev], grid[pNext], sNext);
-                                    // Consecutive-move constraint (H > 0 only)
-                                    if (effectiveMinMoveMs > 0.0 && segMs < effectiveMinMoveMs)
-                                        continue;
-                                    // Absolute minimum segment duration (unconditional)
-                                    if (minSegMs > 0.0 && segMs < minSegMs)
-                                        continue;
-                                    const int nextConsec = curConsec + 1;
-                                    if (nextConsec > maxConsecLimit)
-                                        continue;
-                                    relax(pNext, sNext, segMs, 0.0, nextConsec);
-                                }
-                            }
-                            // hold -> hold (extend the pause with any variant)
-                            if (H > 0 && pPrev >= pNextBegin)
-                            {
-                                for (int h = 0; h < H; h++)
-                                    relax(pPrev, S + h, holdDur[h], 0.0, 0);
-                            }
+                            segIdx = (segIdx - 1 + static_cast<int>(leftSegs.size()))
+                                     % static_cast<int>(leftSegs.size());
                         }
-                        else
+
+                        if (!accelerated)
+                            break; // all segments are at max speed
+
+                        // Recalculate holdT from the updated segment durations
+                        double newLeftAccum = 0.0;
+                        for (const auto& s : leftSegs) newLeftAccum += s.time_ms;
+                        holdT = tStart + static_cast<int>(std::lround(newLeftAccum));
+
+                        // Re-check: can we now extend holdEnd?
+                        if (holdEnd - holdT < minPlateauMs)
                         {
-                            // Gear ladder between real speed states
-                            const int sMin = std::max(0, sPrev - maxDeltaS);
-                            const int sMax = std::min(maxSafeSpeed, sPrev + maxDeltaS);
-
-                            for (int pNext = pNextBegin; pNext < pNextEnd; pNext++)
-                            {
-                                if (pNext == pPrev)
-                                {
-                                    // move -> hold (start a pause)
-                                    if (H > 0)
-                                    {
-                                        for (int h = 0; h < H; h++)
-                                            relax(pPrev, S + h, holdDur[h], 0.0, 0);
-                                    }
-                                    continue;
-                                }
-
-                                // Strict monotonicity: every move segment must advance
-                                // the device position (pNext != pPrev).
-                                if (directionUp && grid[pNext] <= grid[pPrev]) continue;
-                                if (!directionUp && grid[pNext] >= grid[pPrev]) continue;
-
-                                for (int sNext = sMin; sNext <= sMax; sNext++)
-                                {
-                                    const double segMs = calcSegmentTimeMs(
-                                        positions, speeds, grid[pPrev], grid[pNext], sNext);
-                                    // Consecutive-move constraint (H > 0 only)
-                                    if (effectiveMinMoveMs > 0.0 && segMs < effectiveMinMoveMs)
-                                        continue;
-                                    // Absolute minimum segment duration (unconditional)
-                                    if (minSegMs > 0.0 && segMs < minSegMs)
-                                        continue;
-                                    const int nextConsec = curConsec + 1;
-                                    if (nextConsec > maxConsecLimit)
-                                        continue;
-                                    const double dv = (k == 1)
-                                        ? 0.0
-                                        : (vOfSpeed[sNext] - vOfSpeed[sPrev]);
-                                    relax(pNext, sNext, segMs, dv, nextConsec);
-                                }
-                            }
+                            diff = minPlateauMs - (holdEnd - holdT);
+                            if (holdEnd + minMoveSegsMs <= tEnd - diff)
+                                holdEnd += diff;
                         }
                     }
                 }
             }
+
+            holdDurationMs = static_cast<double>(holdEnd - holdT);
+
+            outSegments.insert(outSegments.end(), leftSegs.begin(), leftSegs.end());
+            outSegments.push_back({ holdDev, DEVICE_STOP_SPEED, holdDurationMs });
         }
 
-        // Select the best final node at posIdx = P-1 (scan all speed and
-        // consecutive-move states)
-        int bestFinalSpeed = -1;
-        int bestFinalConsec = 0;
-        double bestFinalCost = std::numeric_limits<double>::infinity();
-        for (int s = 0; s < ST; s++)
+        // ------------------------------------------------------------------
+        // Step 3: plan the RIGHT move section [holdEnd, tEnd] with the DP.
+        // Step 4: if the right section's time deviation exceeds
+        // maxNormResultTimeDeviationMs, re-plan the right portion using the
+        // full hold-zone algorithm starting from the right edge of the hold.
+        // ------------------------------------------------------------------
+        if (tEnd > holdEnd)
         {
-            for (int c = 0; c <= maxConsecLimit; c++)
+            bool holdZoneRequired = false;
             {
-                if (dp[numSteps][P - 1][s][c].cost < bestFinalCost)
+                const double minSpeedMmS = speeds.front().second;
+                const double distMm = std::abs(
+                    mmForDevPos(positions, static_cast<double>(posEnd)) -
+                    mmForDevPos(positions, static_cast<double>(holdDev)));
+                const double minAvailableTimeS = (double)(tEnd - holdEnd - maxNormResultTimeDeviationMs) / 1000.0;
+                const double minReachMm = minSpeedMmS * minAvailableTimeS;
+
+                if (distMm < minReachMm)
                 {
-                    bestFinalCost = dp[numSteps][P - 1][s][c].cost;
-                    bestFinalSpeed = s;
-                    bestFinalConsec = c;
+                    holdZoneRequired = true;
                 }
             }
+
+            if (!holdZoneRequired)
+            {
+                std::vector<Segment> rightSegs;
+                double bestAccum = 0.0;
+                int bestDev = INT_MAX;
+
+                if (!getBestHalfStrokeDP(positions, speeds, origin, holdDev, posEnd,
+                    holdEnd, tEnd, maxDev, maxMoveSegsBetweenHolds, rightSegs,
+                    minSegmentDurationMs, maxOriginSpeedDiff, maxPlannedTimeDeviationMs,
+                    maxNormResultTimeDeviationMs))
+                    holdZoneRequired = true;
+
+                if (!holdZoneRequired)
+                {
+                    double rightAccum = 0.0;
+                    for (const auto& s : rightSegs) rightAccum += s.time_ms;
+                    bestDev = std::abs((int)rightAccum - (tEnd - holdEnd));
+                    if ((bestDev <= maxNormResultTimeDeviationMs) || (tEnd - holdEnd < minPlateauMs + minMoveSegsMs))
+                    {
+                        outSegments.insert(outSegments.end(), rightSegs.begin(), rightSegs.end());
+                    }
+                    else
+                    {
+                        holdZoneRequired = true;
+                    }
+                }
+            }
+
+            if (holdZoneRequired)
+            {
+                std::vector<Segment> recSegs;
+                if (!planHalfStrokeDPHoldZones(positions, speeds, origin,
+                    holdDev, posEnd, holdEnd, tEnd, maxDev, minPlateauMs, recSegs,
+                    maxMoveSegsBetweenHolds, minMoveSegsMs, minSegmentDurationMs,
+                    maxOriginSpeedDiff, maxPlannedTimeDeviationMs, maxNormResultTimeDeviationMs))
+                    return false;
+                outSegments.insert(outSegments.end(), recSegs.begin(), recSegs.end());
+            }
         }
-        if (bestFinalSpeed < 0) return false;
 
-        // Backtrack to recover the optimal chain
-        std::vector<Segment> segs(numSteps);
-        int curP = P - 1;
-        int curS = bestFinalSpeed;
-        int curConsec = bestFinalConsec;
-        for (int k = numSteps; k >= 1; k--)
-        {
-            const DpNode& node = dp[k][curP][curS][curConsec];
-            const int prevP = node.prevPosIdx;
-            const int prevS = node.prevSpeed;
-
-            segs[k - 1].dev_pos   = grid[curP];
-            segs[k - 1].dev_speed = (curS >= S) ? DEVICE_STOP_SPEED : curS;
-            segs[k - 1].time_ms = (prevP >= 0)
-                ? ((curS >= S)
-                    ? holdDur[curS - S]
-                    : calcSegmentTimeMs(positions, speeds, grid[prevP], grid[curP], curS))
-                : 0.0;
-
-            curP = prevP;
-            curS = prevS;
-            curConsec = node.prevConsec;
-        }
-
-        outSegments = std::move(segs);
         return true;
     }
 } // namespace FredorchSplinePlanner

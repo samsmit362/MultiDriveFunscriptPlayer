@@ -162,6 +162,16 @@ cv::String VideoTimeToStr(__int64 pos);
 void event_pump_pause(int ms_total, int ms_tick = 10);
 bool get_fredorch_statistics_data(fredorch_data& fd);
 
+struct FredorchPhaseCorrector {
+    double base_bias(double dur_ms);
+    void reset();
+    double get_corr(double dif);
+};
+
+//---------------------------------------------------------------
+
+#define time_diff_in_milliseconds(a, b, c) (((a.QuadPart - b.QuadPart)*(__int64)1000)/c.QuadPart)
+
 //---------------------------------------------------------------
 
 enum VideoPlayerTypes
